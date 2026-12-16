@@ -1,5 +1,7 @@
-FROM freqtradeorg/freqtrade:stable_freqai
-COPY --chown=ftuser:ftuser config.json /freqtrade/config.json
-COPY --chown=ftuser:ftuser user_data/strategies/ /freqtrade/user_data/strategies/
-ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-CMD ["trade","--config","/freqtrade/config.json","--strategy","QuantAI","--freqaimodel","LightGBMRegressor"]
+FROM python:3.11-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir flask requests numpy lightgbm
+WORKDIR /app
+COPY mexc_app.py .
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+CMD ["python","mexc_app.py"]
