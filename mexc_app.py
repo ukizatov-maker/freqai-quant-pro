@@ -6,9 +6,23 @@ state={"status":"Загрузка данных MEXC"}
 def run():
     while True:
         try:
-            r=requests.get("https://contract.mexc.com/api/v1/contract/kline/SOL_USDT",params={"interval":"Min5","start":int(time.time())-86400*3,"end":int(time.time())},timeout=20)
-            r.raise_for_status()
-            d=r.json()["data"]
+            errors=[]
+            d=None
+            for host in ("https://contract.mexc.com","https://api.mexc.com"):
+                try:
+                    r=requests.get(host+"/api/v1/contract/kline/SOL_USDT",params={"interval":"Min5"},headers={"Accept":"application/json","User-Agent":"MEXCQuantAnalytics/1.0"},timeout=15)
+                    r.raise_for_status()
+                    payload=r.json()
+                    candidate=payload.get("data")
+                    if not isinstance(candidate,dict) or not all(k in candidate for k in ("close","high","low","time")):
+                        raise ValueError(str(payload.get("message",payload.get("msg","Нет свечей")))+" code="+str(payload.get("code")))
+                    if len(candidate["close"])<100: raise ValueError("Недостаточно свечей")
+                    if time.time()-float(candidate["time"][-1])>900: raise ValueError("Устаревшие свечи")
+                    d=candidate
+                    break
+                except Exception as e:
+                    errors.append(host+": "+str(e))
+            if d is None: raise ValueError("; ".join(errors))
             c=np.asarray(d["close"],dtype=float)
             if len(c)<100: raise ValueError("Недостаточно свечей")
             c=c[:-1]
