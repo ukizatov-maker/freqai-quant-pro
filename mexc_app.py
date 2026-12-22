@@ -2,7 +2,7 @@ import os,time,threading,requests,numpy as np
 from flask import Flask,render_template_string
 
 app=Flask(__name__)
-symbols=("SOL","AAVE","FIGHT","ADA","DUSK")
+symbols=("SOL","AAVE","FIGHT","ADA","DUSK","BTW","JELLYJELLY")
 states={s:{"status":"Загрузка данных MEXC"} for s in symbols}
 def scan(symbol):
         state=states[symbol]
