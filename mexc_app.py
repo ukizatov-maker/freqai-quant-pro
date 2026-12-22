@@ -63,6 +63,24 @@ def scan(symbol):
                 "FVG proxy":l[-1]-h[-3] if l[-1]>h[-3] else h[-1]-l[-3] if h[-1]<l[-3] else price-c[-2],
                 "Chaikin flow":np.sum(((2*c[-20:]-h[-20:]-l[-20:])/(h[-20:]-l[-20:]+1e-15))*v[-20:])
             }
+            # Additional directional hypotheses, all based on closed candles.
+            ret=np.diff(np.log(c))
+            for n in (3,5,8,13,21):
+                scores["EMA slope "+str(n)]=ema(c,n)-ema(c[:-1],n)
+                scores["Return acceleration "+str(n)]=np.mean(ret[-n:])-np.mean(ret[-2*n:-n])
+                scores["Volume pressure "+str(n)]=np.sum(ret[-n:]*v[-n:])
+                scores["Range breakout "+str(n)]=price-(h[-n-1:-1].max()+l[-n-1:-1].min())/2
+                scores["Risk adjusted momentum "+str(n)]=np.mean(ret[-n:])/(np.std(ret[-n:])+1e-12)
+            scores["Kaufman efficiency"]= (price-c[-11])/(np.abs(np.diff(c[-11:])).sum()+1e-12)
+            scores["Volume trend divergence"]=np.mean(ret[-5:]*v[-5:])-np.mean(ret[-10:-5]*v[-10:-5])
+            scores["Regression residual"]=price-np.polyval(np.polyfit(np.arange(20),c[-21:-1],1),20)
+            # Historical nearest-neighbor patterns, labels strictly in the past.
+            features=np.array([ret[i-5:i] for i in range(5,len(ret)-1)])
+            labels=np.array([ret[i:i+2].sum() for i in range(5,len(ret)-1)])
+            dist=np.sum((features-ret[-5:])**2,axis=1)
+            scores["Нострадамус"]=np.mean(labels[np.argsort(dist)[:10]])
+            # Mean-reversion hypothesis, not supernatural prediction.
+            scores["Ванга"]=(np.mean(c[-12:])-price)/(np.std(c[-12:])+1e-12)
             votes={k:1 if q>0 else -1 if q<0 else 0 for k,q in scores.items()}
             stats=state.setdefault("stats",{})
             now=time.time()
@@ -80,7 +98,7 @@ def scan(symbol):
             p=sum(votes[k]*weights[k] for k in votes)
             direction=1 if p>0 else -1 if p<0 else (1 if price>=c[-2] else -1)
             if not state.get("pending"): state["pending"]={"time":now,"price":price,"votes":votes,"side":direction}
-            state.update(votes=votes,longs=sum(q>0 for q in votes.values()),shorts=sum(q<0 for q in votes.values()),agreement=round(abs(p)/sum(weights.values())*100),accuracy=round(100*state.get("hits",0)/max(1,state.get("total",0)),1))
+            state.update(votes=votes,longs=sum(q>0 for q in votes.values()),shorts=sum(q<0 for q in votes.values()),agreement=round(100*sum(weights[k] for k in votes if votes[k]==direction)/sum(weights.values())),accuracy=round(100*state.get("hits",0)/max(1,state.get("total",0)),1))
             lo=price-0.2*atr
             hi=price+0.2*atr
             stop=price-direction*1.5*atr
@@ -99,6 +117,6 @@ def run():
         time.sleep(max(1,120-(time.monotonic()-started)))
 @app.route("/")
 def home():
-    return render_template_string("""<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><style>body{background:#101820;color:#eee;font:18px system-ui;padding:20px}section{background:#202d38;padding:18px;border-radius:16px}small{color:#bbb}</style><h2>MEXC QUANT AI V7 · 20 ANALYSTS</h2>{% for symbol,s in states.items() %}<section style="margin-bottom:16px"><p>{{s.status}}</p><h3>{{symbol}}/USDT Futures</h3>{% if s.price and s.status == "Данные получены" %}<p>Последняя закрытая свеча: {{s.price}}</p><h2 style="color:{{ '#49d99a' if s.side == 'LONG' else '#ff7777' }}">{{s.side}}</h2><p>Диапазон входа: <b>{{s.entry_low}} – {{s.entry_high}}</b></p><p style="color:#ff7777">Stop Loss: {{s.stop}}</p><p style="color:#49d99a">Take Profit 1: {{s.tp1}} (1R)<br>Take Profit 2: {{s.tp2}} (2R)<br>Take Profit 3: {{s.tp3}} (3R)</p><p>ATR (14): {{s.atr}}</p><small>Расчетные уровни по закрытой свече, не подтвержденные исполнением. Не входить вне диапазона. Комиссии и проскальзывание не учтены.</small><p>Прогноз: 120 секунд · LONG {{s.longs}} / SHORT {{s.shorts}}</p><p>Баланс взвешенных голосов: {{s.agreement}}%</p><details><summary>20 аналитических модулей</summary>{% for name,vote in s.votes.items() %}<p>{{name}}: {{ "LONG" if vote>0 else "SHORT" if vote<0 else "0" }}</p>{% endfor %}</details><p>Проверено: {{s.total|default(0)}} · Верно: {{s.hits|default(0)}} · Точность: {{s.accuracy}}%</p><small>Последний анализ: <time data-utc="{{s.updated}}">{{s.updated}}</time></small>{% endif %}</section>{% endfor %}<p>Только аналитика. 20 правил по минутным свечам, не независимые ИИ. Проверка примерно каждые 120 секунд. Статистика хранится до перезапуска.</p><script>document.querySelectorAll("time[data-utc]").forEach(e=>{const d=new Date(e.dataset.utc.replace(" UTC","Z").replace(" ","T"));if(!isNaN(d.getTime()))e.textContent=d.toLocaleString("ru-RU",{hour12:false,timeZoneName:"short"});});</script>""",states={k:dict(v) for k,v in states.items()})
+    return render_template_string("""<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><style>body{background:#101820;color:#eee;font:18px system-ui;padding:20px}section{background:#202d38;padding:18px;border-radius:16px}small{color:#bbb}</style><h2>MEXC QUANT AI V8 · 50 ANALYSTS</h2>{% for symbol,s in states.items() %}<section style="margin-bottom:16px"><p>{{s.status}}</p><h3>{{symbol}}/USDT Futures</h3>{% if s.price and s.status == "Данные получены" %}<p>Последняя закрытая свеча: {{s.price}}</p><h2 style="color:{{ '#49d99a' if s.side == 'LONG' else '#ff7777' }}">{{s.side}}</h2><p>Диапазон входа: <b>{{s.entry_low}} – {{s.entry_high}}</b></p><p style="color:#ff7777">Stop Loss: {{s.stop}}</p><p style="color:#49d99a">Take Profit 1: {{s.tp1}} (1R)<br>Take Profit 2: {{s.tp2}} (2R)<br>Take Profit 3: {{s.tp3}} (3R)</p><p>ATR (14): {{s.atr}}</p><small>Расчетные уровни по закрытой свече, не подтвержденные исполнением. Не входить вне диапазона. Комиссии и проскальзывание не учтены.</small><p>Прогноз: 120 секунд · LONG {{s.longs}} / SHORT {{s.shorts}}</p><p>Баланс взвешенных голосов: {{s.agreement}}%</p><details><summary>50 аналитических модулей</summary>{% for name,vote in s.votes.items() %}<p>{{name}}: {{ "LONG" if vote>0 else "SHORT" if vote<0 else "0" }}</p>{% endfor %}</details><p>Проверено: {{s.total|default(0)}} · Верно: {{s.hits|default(0)}} · Точность: {{s.accuracy if s.total else "—"}}{% if s.total %}%{% endif %}</p><small>Последний анализ: <time data-utc="{{s.updated}}">{{s.updated}}</time></small>{% endif %}</section>{% endfor %}<p>Только аналитика. 50 правил по минутным свечам, не независимые ИИ. Проверка примерно каждые 120 секунд. Статистика хранится до перезапуска.</p><script>document.querySelectorAll("time[data-utc]").forEach(e=>{const d=new Date(e.dataset.utc.replace(" UTC","Z").replace(" ","T"));if(!isNaN(d.getTime()))e.textContent=d.toLocaleString("ru-RU",{hour12:false,timeZoneName:"short"});});</script>""",states={k:dict(v) for k,v in states.items()})
 threading.Thread(target=run,daemon=True).start()
 if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","10000")))
