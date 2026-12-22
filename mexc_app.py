@@ -1,6 +1,6 @@
 import os,time,threading,requests,numpy as np
 from flask import Flask,render_template_string
-from lightgbm import LGBMRegressor
+
 app=Flask(__name__)
 symbols=("SOL","AAVE","FIGHT","ADA","DUSK")
 states={s:{"status":"Загрузка данных MEXC"} for s in symbols}
@@ -11,52 +11,94 @@ def scan(symbol):
             d=None
             for host in ("https://contract.mexc.com","https://api.mexc.com"):
                 try:
-                    r=requests.get(host+"/api/v1/contract/kline/"+symbol+"_USDT",params={"interval":"Min5"},headers={"Accept":"application/json","User-Agent":"MEXCQuantAnalytics/1.0"},timeout=15)
+                    r=requests.get(host+"/api/v1/contract/kline/"+symbol+"_USDT",params={"interval":"Min1"},headers={"Accept":"application/json","User-Agent":"MEXCQuantAnalytics/1.0"},timeout=15)
                     r.raise_for_status()
                     payload=r.json()
                     candidate=payload.get("data")
                     if not isinstance(candidate,dict) or not all(k in candidate for k in ("close","high","low","time")):
                         raise ValueError(str(payload.get("message",payload.get("msg","Нет свечей")))+" code="+str(payload.get("code")))
                     if len(candidate["close"])<100: raise ValueError("Недостаточно свечей")
-                    if time.time()-float(candidate["time"][-1])>900: raise ValueError("Устаревшие свечи")
+                    if time.time()-float(candidate["time"][-1])>180: raise ValueError("Устаревшие свечи")
                     d=candidate
                     break
                 except Exception as e:
                     errors.append(host+": "+str(e))
             if d is None: raise ValueError("; ".join(errors))
-            c=np.asarray(d["close"],dtype=float)
-            if len(c)<100: raise ValueError("Недостаточно свечей")
-            c=c[:-1]
-            x=np.array([[c[i]/c[i-k]-1 for k in (1,3,6,12,24)] for i in range(24,len(c))])
-            y=c[30:]/c[24:-6]-1
-            n=int(len(y)*.8)
-            model=LGBMRegressor(n_estimators=40,n_jobs=1,verbosity=-1)
-            model.fit(x[:n-6],y[:n-6])
-            score=float(np.mean(np.sign(model.predict(x[n:len(y)]))==np.sign(y[n:])))
-            model.fit(x[:len(y)],y)
-            p=float(model.predict(x[-1:])[0])
-            price=float(c[-1])
+            c=np.asarray(d["close"],dtype=float)[:-1]
             h=np.asarray(d["high"],dtype=float)[:-1]
             l=np.asarray(d["low"],dtype=float)[:-1]
+            v=np.asarray(d.get("vol",[]),dtype=float)[:-1]
+            if len(v)!=len(c) or not np.all(np.isfinite(c)) or np.any(c<=0): raise ValueError("Некорректные данные")
+            price=float(c[-1])
+            def ema(x,n):
+                z=float(x[0])
+                for q in x[1:]: z+=(float(q)-z)*2/(n+1)
+                return z
+            def rsi(x):
+                z=np.diff(x)[-14:]
+                return 100*np.maximum(z,0).sum()/(np.abs(z).sum()+1e-15)
             atr=float(np.mean(np.maximum(h[1:]-l[1:],np.maximum(abs(h[1:]-c[:-1]),abs(l[1:]-c[:-1])))[-14:]))
-            direction=1 if p>0 else -1
+            if atr<=0: raise ValueError("Нет волатильности")
+            mac=np.array([ema(c[:i],12)-ema(c[:i],26) for i in range(len(c)-12,len(c)+1)])
+            rs=np.array([rsi(c[:i]) for i in range(len(c)-14,len(c)+1)])
+            up=h[1:]-h[:-1]; dn=l[:-1]-l[1:]
+            dm=np.where((up>dn)&(up>0),up,0)-np.where((dn>up)&(dn>0),dn,0)
+            scores={
+                "RSI":rs[-1]-50,"MACD":mac[-1]-ema(mac,9),
+                "EMA":ema(c,9)-ema(c,21),"Bollinger":price-np.mean(c[-20:]),
+                "Stoch RSI":rs[-1]-(rs.max()+rs.min())/2,
+                "VWAP":price-np.average(c[-20:],weights=v[-20:]+1e-15),
+                "Directional movement":dm[-14:].sum(),
+                "ATR breakout":(price-c[-2])/atr,
+                "Ichimoku":price-(h[-26:].max()+l[-26:].min())/2,
+                "OBV":np.sum(np.sign(np.diff(c)[-10:])*v[-10:]),
+                "Volume impulse":np.sum(np.diff(c)[-5:]*v[-5:]),
+                "Momentum 2m":price-c[-3],
+                "Momentum 5m":price-c[-6],
+                "Price action":price-(h[-2]+l[-2])/2,
+                "Range position":price-(h[-10:].max()+l[-10:].min())/2,
+                "CCI":price-np.mean((h[-20:]+l[-20:]+c[-20:])/3),
+                "Williams R":price-(h[-14:].max()+l[-14:].min())/2,
+                "Trend slope":np.polyfit(np.arange(8),c[-8:],1)[0],
+                "FVG proxy":l[-1]-h[-3] if l[-1]>h[-3] else h[-1]-l[-3] if h[-1]<l[-3] else price-c[-2],
+                "Chaikin flow":np.sum(((2*c[-20:]-h[-20:]-l[-20:])/(h[-20:]-l[-20:]+1e-15))*v[-20:])
+            }
+            votes={k:1 if q>0 else -1 if q<0 else 0 for k,q in scores.items()}
+            stats=state.setdefault("stats",{})
+            now=time.time()
+            old=state.get("pending")
+            if old and now-old["time"]>=120:
+                actual=np.sign(price-old["price"])
+                if actual and now-old["time"]<=180:
+                    for k,q in old["votes"].items():
+                        if q:
+                            t=stats.setdefault(k,[0,0]); t[0]+=int(q==actual); t[1]+=1
+                    state["total"]=state.get("total",0)+1
+                    state["hits"]=state.get("hits",0)+int(old["side"]==actual)
+                state.pop("pending",None)
+            weights={k:0.5+(stats.get(k,[0,0])[0]+5)/(stats.get(k,[0,0])[1]+10) for k in votes}
+            p=sum(votes[k]*weights[k] for k in votes)
+            direction=1 if p>0 else -1 if p<0 else (1 if price>=c[-2] else -1)
+            if not state.get("pending"): state["pending"]={"time":now,"price":price,"votes":votes,"side":direction}
+            state.update(votes=votes,longs=sum(q>0 for q in votes.values()),shorts=sum(q<0 for q in votes.values()),agreement=round(abs(p)/sum(weights.values())*100),accuracy=round(100*state.get("hits",0)/max(1,state.get("total",0)),1))
             lo=price-0.2*atr
             hi=price+0.2*atr
             stop=price-direction*1.5*atr
             worst=hi if direction==1 else lo
             risk=abs(worst-stop)
             state.update(entry_low=format(lo,".7g"),entry_high=format(hi,".7g"),stop=format(stop,".7g"),tp1=format(worst+direction*risk,".7g"),tp2=format(worst+direction*2*risk,".7g"),tp3=format(worst+direction*3*risk,".7g"),atr=format(atr,".7g"))
-            state.update(status="Данные получены",price=price,forecast=round(p*100,3),side="LONG" if p>0 else "SHORT",accuracy=round(score*100,1),updated=time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime()))
+            state.update(status="Данные получены",price=price,side="LONG" if direction>0 else "SHORT",updated=time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime()))
         except Exception as e:
             state.update(status="Ошибка источника: "+str(e))
 def run():
     while True:
+        started=time.monotonic()
         for symbol in symbols:
             scan(symbol)
             time.sleep(1)
-        time.sleep(300)
+        time.sleep(max(1,120-(time.monotonic()-started)))
 @app.route("/")
 def home():
-    return render_template_string("""<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><style>body{background:#101820;color:#eee;font:18px system-ui;padding:20px}section{background:#202d38;padding:18px;border-radius:16px}small{color:#bbb}</style><h2>MEXC QUANT AI</h2>{% for symbol,s in states.items() %}<section style="margin-bottom:16px"><p>{{s.status}}</p><h3>{{symbol}}/USDT Futures</h3>{% if s.price and s.status == "Данные получены" %}<p>Последняя закрытая свеча: {{s.price}}</p><h2 style="color:{{ '#49d99a' if s.side == 'LONG' else '#ff7777' }}">{{s.side}}</h2><p>Диапазон входа: <b>{{s.entry_low}} – {{s.entry_high}}</b></p><p style="color:#ff7777">Stop Loss: {{s.stop}}</p><p style="color:#49d99a">Take Profit 1: {{s.tp1}} (1R)<br>Take Profit 2: {{s.tp2}} (2R)<br>Take Profit 3: {{s.tp3}} (3R)</p><p>ATR (14): {{s.atr}}</p><small>Расчетные уровни по закрытой свече, не подтвержденные исполнением. Не входить вне диапазона. Комиссии и проскальзывание не учтены.</small><p>Прогноз на 30 мин: {{s.forecast}}%</p><p>Историческая точность направления: {{s.accuracy}}%</p><small>{{s.updated}}</small>{% endif %}</section>{% endfor %}<p>Только аналитика. LightGBM, не FreqAI. Не торговый сигнал с гарантией. Обновление модели каждые 5 минут.</p>""",states={k:dict(v) for k,v in states.items()})
+    return render_template_string("""<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><style>body{background:#101820;color:#eee;font:18px system-ui;padding:20px}section{background:#202d38;padding:18px;border-radius:16px}small{color:#bbb}</style><h2>MEXC QUANT AI V7 · 20 ANALYSTS</h2>{% for symbol,s in states.items() %}<section style="margin-bottom:16px"><p>{{s.status}}</p><h3>{{symbol}}/USDT Futures</h3>{% if s.price and s.status == "Данные получены" %}<p>Последняя закрытая свеча: {{s.price}}</p><h2 style="color:{{ '#49d99a' if s.side == 'LONG' else '#ff7777' }}">{{s.side}}</h2><p>Диапазон входа: <b>{{s.entry_low}} – {{s.entry_high}}</b></p><p style="color:#ff7777">Stop Loss: {{s.stop}}</p><p style="color:#49d99a">Take Profit 1: {{s.tp1}} (1R)<br>Take Profit 2: {{s.tp2}} (2R)<br>Take Profit 3: {{s.tp3}} (3R)</p><p>ATR (14): {{s.atr}}</p><small>Расчетные уровни по закрытой свече, не подтвержденные исполнением. Не входить вне диапазона. Комиссии и проскальзывание не учтены.</small><p>Прогноз: 120 секунд · LONG {{s.longs}} / SHORT {{s.shorts}}</p><p>Баланс взвешенных голосов: {{s.agreement}}%</p><details><summary>20 аналитических модулей</summary>{% for name,vote in s.votes.items() %}<p>{{name}}: {{ "LONG" if vote>0 else "SHORT" if vote<0 else "0" }}</p>{% endfor %}</details><p>Проверено: {{s.total|default(0)}} · Верно: {{s.hits|default(0)}} · Точность: {{s.accuracy}}%</p><small>{{s.updated}}</small>{% endif %}</section>{% endfor %}<p>Только аналитика. 20 правил по минутным свечам, не независимые ИИ. Проверка примерно каждые 120 секунд. Статистика хранится до перезапуска.</p>""",states={k:dict(v) for k,v in states.items()})
 threading.Thread(target=run,daemon=True).start()
 if __name__=="__main__": app.run(host="0.0.0.0",port=int(os.getenv("PORT","10000")))
